@@ -6,11 +6,14 @@ import os
 import sys
 import asyncio
 import logging
+import warnings
 from pathlib import Path
-from typing import List
+from collections.abc import AsyncIterator
 from huggingface_hub import login
 from langchain.chat_models import init_chat_model
+from langchain_core.runnables import RunnableConfig
 
+from mainGraph import MainGraph
 
 # 添加模块路径
 sys.path.append(str(Path(__file__).parent))
@@ -40,9 +43,14 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("openai").setLevel(logging.WARNING)
 logging.getLogger("langchain").setLevel(logging.WARNING)
 logging.getLogger("jieba").setLevel(logging.WARNING)
+logging.getLogger("transformers").setLevel(logging.ERROR)
+
+warnings.filterwarnings("ignore", message=".*Pydantic serializer warnings.*")
+
 
 # 登录Hugging Face Hub（如果需要）
-login(token=os.getenv("HF_TOKEN"))
+if "HF_TOKEN" not in os.environ:
+    login(token=os.getenv("HF_TOKEN"))
 
 class RecipeRAGSystem:
     """食谱RAG系统主类"""
@@ -59,6 +67,7 @@ class RecipeRAGSystem:
         self.index_module: IndexConstructionModule | None = None
         self.retrieval_module: RetrievalOptimizationModule | None = None
         self.generation_module: GenerationIntegrationModule | None = None
+        self.main_graph: MainGraph | None = None
         self.llm = None
 
         # 检查数据路径
@@ -69,9 +78,10 @@ class RecipeRAGSystem:
         if not os.getenv("MOONSHOT_API_KEY"):
             raise ValueError("请设置 MOONSHOT_API_KEY 环境变量")
     
-    def initialize_system(self):
+
+    async def _initialize_system(self):
         """初始化所有模块"""
-        print("🚀 正在初始化RAG系统...")
+        print("🚀  正在初始化RAG系统...")
 
          # 0.初始化llm
         print("初始化llm...")
@@ -79,7 +89,13 @@ class RecipeRAGSystem:
 
         # 1. 初始化数据准备模块
         print("初始化数据准备模块...")
-        self.data_module = DataPreparationModule(self.config.data_path)
+        self.data_module = await DataPreparationModule.create(
+            self.config.data_path,
+            self.config.mongodb_uri, 
+            self.config.mongodb_database,
+            self.config.documents_collection,
+            self.config.chunks_collection
+        )
 
         # 2. 初始化索引构建模块
         print("初始化索引构建模块...")
@@ -90,10 +106,22 @@ class RecipeRAGSystem:
         )
 
         # 3. 初始化生成集成模块
-        print("🤖 初始化生成集成模块...")
+        print("🤖  初始化生成集成模块...")
         self.generation_module = GenerationIntegrationModule(llm=self.llm)
 
-        print("✅ 系统初始化完成！")
+
+        # 4. 初始化主图运行配置
+        self.main_graph_config = RunnableConfig(
+            configurable={
+                'thread_id': 'user0-conversation0', # 用于区分LangGraph中检查点，标识一个对话窗口
+                'top_k': self.config.top_k, 
+                'search_threshold': self.config.threshold_config['search_threshold'],
+                'match_threshold': self.config.threshold_config['match_threshold'],
+                'stream_output_tags': self.config.stream_output_tags,  # 用于标记哪些LLM输出需要流式传递给前端
+            }
+        )
+
+        print("✅  系统初始化完成！")
 
 
     def _setup_llm(self):
@@ -119,29 +147,36 @@ class RecipeRAGSystem:
         if self.index_module is None or self.data_module is None:
             raise ValueError("请先初始化系统")
 
+        # 0. 尝试加载菜谱文档和文本块，不存在则插入到MongoDB数据库中
+        if not await self.data_module.inspect_mongodb_strore(self.config.documents_collection):
+            print("未找到菜谱文档集合，正在加载并插入MongoDB数据库...")
+            await self.data_module.save_documents_to_mongodb(self.config.documents_collection)
+        if not await self.data_module.inspect_mongodb_strore(self.config.chunks_collection):
+            print("未找到文本块集合，正在进行文本分块并插入MongoDB数据库...")
+            await self.data_module.save_chunks_to_mongodb(self.config.chunks_collection)
+        print("✅  菜谱文档和文本块已准备就绪！")
+
         # 1. 尝试加载已保存的索引
+        # 如何不存在则重新构建documents和chunks，并构建其向量索引
         if await self.index_module.load_index():
-            print("✅ 成功加载已保存的向量索引！")
-            # 仍需要加载文档以获取统计信息和后续使用
-            print("加载食谱文档并进行分块...")
-            self.data_module.load_documents()
-            self.data_module.chunk_documents()
+            print("✅  成功加载已保存的向量索引！")
         else:
             print("未找到已保存的索引，开始构建新索引...")
 
-            # 2. 加载文档
-            print("加载食谱文档...")
-            self.data_module.load_documents()
+            # 1. 加载文档
+            if not self.data_module.documents:
+                self.data_module.load_documents()
 
-            # 3. 文本分块
-            print("进行文本分块...")
-            chunks = self.data_module.chunk_documents()
+            # 2. 文本分块
+            if not self.data_module.chunks:
+                self.data_module.chunk_documents()
 
-            # 4. 构建并保存向量索引
+            # 3. 构建并保存向量索引
             print("构建并保存向量索引...")
-            await self.index_module.build_vector_index(chunks)
+            await self.index_module.build_vector_index(self.data_module.chunks)
+        print("✅  向量索引已准备就绪！")
 
-        # 6. 初始化检索优化模块
+        # 2. 初始化检索优化模块
         print("初始化检索优化...")
         if self.index_module.qdrant_client is not None:
             self.retrieval_module = RetrievalOptimizationModule(
@@ -150,22 +185,22 @@ class RecipeRAGSystem:
                 self.config.collection_name, 
                 self.llm, 
                 self.config.hyde_llm_config,
-                self.config.reranker_config
+                self.config.rerank_api_config
             )
 
         # 7. 显示统计信息
-        stats = self.data_module.get_statistics()
-        print(f"\n📊 知识库统计:")
+        stats = await self.data_module.get_statistics()
+        print(f"\n📊  知识库统计:")
         print(f"   文档总数: {stats['total_documents']}")
         print(f"   文本块数: {stats['total_chunks']}")
-        print(f"   菜品分类: {list(stats['categories'].keys())}")
+        print(f"   菜品分类: {stats['categories']}")
         print(f"   难度分布: {stats['difficulties']}")
 
-        print("✅ 知识库构建完成！")
+        print("✅  知识库构建完成！")
 
 
-    
-    async def ask_question(self, question: str, stream: bool = False):
+
+    async def ask_question(self, question: str, stream: bool = False) -> str | AsyncIterator[str]:
         """
         回答用户问题
 
@@ -176,169 +211,74 @@ class RecipeRAGSystem:
         Returns:
             生成的回答或生成器
         """
-        if not all([self.retrieval_module, self.generation_module]):
-            raise ValueError("请先构建知识库")
         
-        print(f"\n❓ 用户问题: {question}")
-
-        if self.generation_module is None or self.retrieval_module is None or self.data_module is None:
-            raise ValueError("模块未初始化")
-
-        # 1. 查询路由
-        route_type = self.generation_module.query_router(question)
-        print(f"🎯 查询类型: {route_type}")
-
-        # 2. 智能查询重写（根据路由类型）
-        if route_type == 'list':
-            # 列表查询保持原查询
-            rewritten_query = question
-            print(f"📝 列表查询保持原样: {question}")
-        else:
-            # 详细查询和一般查询使用智能重写
-            print("🤖 智能分析查询...")
-            rewritten_query = self.generation_module.query_rewrite(question)
-        
-        # 3. 文档向量检索，并重排结果
-        print("🔍 检索相关文档...")
-        if route_type == 'list':
-            relevant_docs = await self.retrieval_module.hyde_search(rewritten_query, top_k=self.config.top_k)  # 三个假设性文档嵌入 + 混合搜索 + reranker重排
-        else:
-            relevant_docss = await self.retrieval_module.hybrid_search(rewritten_query)  # 全检索，自动结合元数据过滤和混合检索，重排使用的RRF算法，也可以选择reranker
-            relevant_docs = [doc for sublist in relevant_docss for doc in sublist]  # 展平列表
-
-
-        # 显示检索到的子块信息
-        if relevant_docs:
-            doc_info = []
-            for doc in relevant_docs:
-                dish_name = doc.metadata.get('dish_name', '未知菜品')
-                title = []
-                for t in ['主标题', '二级标题', '三级标题']:
-                    if doc.metadata.get(t):
-                        title.append(doc.metadata.get(t))
-                doc_info.append(f"{dish_name}({'-'.join(title)})")
-
-            print(f"找到 {len(relevant_docs)} 个相关文档块: {', '.join(doc_info)}")
-
-
-        # 4. 检查是否找到相关内容并显示找到的文档名称
-        if not relevant_docs:
-            return "抱歉，没有找到相关的食谱信息。请尝试其他菜品名称或关键词。"
-        
-        doc_names = []
-        for doc in relevant_docs:
-            dish_name = doc.metadata.get('dish_name', '未知菜品')
-            doc_names.append(dish_name)
-        if doc_names:
-            print(f"找到文档: {', '.join(doc_names)}")
-
-        # 5. 根据路由类型选择回答方式
-        if route_type == 'list':
-            # 列表查询：直接返回菜品名称列表
-            print("📋 生成菜品列表...")
-
-            return self.generation_module.generate_list_answer(question, relevant_docs)
-        else:
-            # 详细查询：获取完整文档并生成详细回答
-            print("✍️ 生成详细回答...")
-
-            if route_type == "detail":
-                # 详细查询使用分步指导模式
-                if stream:
-                    return self.generation_module.generate_step_by_step_answer_stream(question, relevant_docs)
-                else:
-                    return self.generation_module.generate_step_by_step_answer(question, relevant_docs)
-            else:
-                # 一般查询使用基础回答模式
-                if stream:
-                    return self.generation_module.generate_basic_answer_stream(question, relevant_docs)
-                else:
-                    return self.generation_module.generate_basic_answer(question, relevant_docs)
-    
-
-    def _extract_filters_from_query(self, query: str) -> dict:
-        """
-        从用户问题中提取元数据过滤条件
-        """
-        filters = {}
-        # 分类关键词
-        category_keywords = DataPreparationModule.get_supported_categories()
-        for cat in category_keywords:
-            if cat in query:
-                filters['category'] = cat
-                break
-
-        # 难度关键词
-        difficulty_keywords = DataPreparationModule.get_supported_difficulties()
-        for diff in sorted(difficulty_keywords, key=len, reverse=True):
-            if diff in query:
-                filters['difficulty'] = diff
-                break
-
-        return filters
-    
-    def search_by_category(self, category: str, query: str = "") -> List[str]:
-        """
-        按分类搜索菜品
-        
-        Args:
-            category: 菜品分类
-            query: 可选的额外查询条件
+        async def _stream_generator():
+            """
+            内部流式生成器
             
-        Returns:
-            菜品名称列表
-        """
-        if not self.retrieval_module:
-            raise ValueError("请先构建知识库")
-        
-        # 使用元数据过滤搜索
-        search_query = query if query else category
-        filters = {"category": category}
-        
-        docs = self.retrieval_module.metadata_filtered_search(search_query, filters, top_k=10) or []
-        
-        # 提取菜品名称
-        dish_names = []
-        for doc in docs:
-            dish_name = doc.metadata.get('dish_name', '未知菜品')
-            if dish_name not in dish_names:
-                dish_names.append(dish_name)
-        
-        return dish_names
+            要让一个函数既能返回字符串（str），又能返回生成器（AsyncIterator），必须把含有 yield 的流式逻辑剥离到一个单独的内部函数里。
+            """
+
+            if not self.main_graph or not self.main_graph.app:
+                raise ValueError("请先初始化系统")
+            
+            
+            async for event in self.main_graph.app.astream_events(
+                input={
+                    'query': question, 
+                    'branch_queries': [],
+                    'branch_categories': [],
+                    'branch_results': "clear",        # 防止上一轮结果污染当前对话
+                    'relevant_docs_total': "clear",   # 防止上一轮结果污染当前对话
+                    'result': "", 
+                }, 
+                config=self.main_graph_config, 
+                version="v2"
+            ):
+                if event['event'] == "on_custom_event" and event['name'] == "docs_num_info":
+                    relevant_docs_total = event['data'].get('relevant_docs_total', '未知')
+                    yield f"🔍  查询完成！共检索到{relevant_docs_total}个相关文档\n" + "\n📣  回答：\n"
+
+                for llm_with_config in self.config.stream_output_tags:
+                    if llm_with_config in event.get('tags', []) and event['event'] == 'on_chat_model_stream':
+                        yield event['data']['chunk'].content # type: ignore
+
+
+        if stream == True:
+            # 流式输出
+            return _stream_generator() 
+        else:
+            # 普通输出
+            result = await self.main_graph.app.ainvoke(input={  # type: ignore
+                'query': question, 
+                'branch_queries': [],
+                'branch_categories': [],
+                'branch_results': "clear", 
+                'relevant_docs_total': "clear", 
+                'result': ""
+            }, config=self.main_graph_config)  
+
+            prints = f"🔍  查询完成！共检索到{result.get('relevant_docs_total', '未知')}个相关文档\n" + "\n📣  回答：\n"
+            return prints + result.get('result', '')
     
-    # def get_ingredients_list(self, dish_name: str) -> str:
-    #     """
-    #     获取指定菜品的食材信息
 
-    #     Args:
-    #         dish_name: 菜品名称
-
-    #     Returns:
-    #         食材信息
-    #     """
-    #     if not all([self.retrieval_module, self.generation_module]):
-    #         raise ValueError("请先构建知识库")
-
-    #     # 搜索相关文档
-    #     docs = self.retrieval_module.hybrid_search(dish_name, top_k=3)
-
-    #     # 生成食材信息
-    #     answer = self.generation_module.generate_basic_answer(f"{dish_name}需要什么食材？", docs)
-
-    #     return answer
-    
     async def run_interactive(self):
         """运行交互式问答"""
         print("=" * 60)
         print("🍽️  尝尝咸淡RAG系统 - 交互式问答  🍽️")
         print("=" * 60)
-        print("💡 解决您的选择困难症，告别'今天吃什么'的世纪难题！")
+        print("💡  解决您的选择困难症，告别'今天吃什么'的世纪难题！")
         
         # 初始化系统
-        self.initialize_system()
+        await self._initialize_system()
         
         # 构建知识库
         await self.build_knowledge_base()
+
+        # 4. 编译LangGraph主图
+        print("🔧  编译LangGraph主图...")
+        self.main_graph = MainGraph(self.llm)
+        self.main_graph.compile_main_graph(self.data_module, self.index_module, self.retrieval_module, self.generation_module)
         
         print("\n交互式问答 (输入'退出'结束):")
         
@@ -353,11 +293,16 @@ class RecipeRAGSystem:
                 stream_choice = input("是否使用流式输出? (y/n, 默认y): ").strip().lower()
                 use_stream = stream_choice != 'n'
 
-                print("\n回答:")
+                print("\n🔍  正在查询中...请稍候...")
                 if use_stream:
                     # 流式输出
-                    # for doc in self.ask_question(user_input, stream=True):
-                    #     print(doc, end="", flush=True)
+                    stream_iter = await self.ask_question(user_input, stream=True)
+                    if not isinstance(stream_iter, AsyncIterator):
+                        print("错误: 预期得到一个异步生成器，但实际返回了一个非生成器对象。")
+                        continue
+                    async for output_chunk in stream_iter:
+                        print(output_chunk, end="", flush=True)
+                    
                     print("\n")
                 else:
                     # 普通输出
@@ -369,7 +314,7 @@ class RecipeRAGSystem:
             except Exception as e:
                 print(f"处理问题时出错: {e}")
         
-        print("\n感谢使用尝尝咸淡RAG系统！")
+        print("\n👋  感谢使用尝尝咸淡RAG系统！")
 
 
 
